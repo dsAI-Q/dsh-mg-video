@@ -134,3 +134,19 @@ PowerShell 的 `Set-Content -Encoding UTF8` 会写 UTF-8 BOM，Python 的 `json.
 
 **36. 改完全局缩放因子，必须验证 1080p 输出逐字节没变**
 把 `S` 的语义改掉属于「影响所有模板」的改动。验证方式不是肉眼看，而是：改动前后对同一时刻出同一帧，比 sha256。这次改前改后都是 `d0cee921…`，才能确信只影响了非 1080p 尺寸。
+
+**37. 转写需要 torch，而引擎的 venv 里没有**
+`mgvideo captions` 用 whisper 转写，但 DSH 自带的 Python 没有 torch；torch 在 ComfyUI 那套 Python 里。第一版直接报 `ModuleNotFoundError: torch`，用户只能自己切解释器。
+修法：捕获这个错，自动找到带 torch 的 Python 原样重跑同一条命令（`MG_ASR_DELEGATED` 标记防递归）。注意便携版 ComfyUI 的 python 是 ComfyUI 目录的**同级兄弟**（`...\python\python.exe`），第一版只找了子目录，所以「找不到」。
+
+**38. MCP server 的 stdout 只能是 JSON-RPC，工具里的 print 会污染协议流**
+任何被调用函数里的 `print` 都会插进 JSON-RPC 流，客户端解析整条连接就废了，而且报错很难懂。
+修法：执行工具期间把 `sys.stdout` 临时指向 `sys.stderr`，finally 里换回来。
+
+**39. --range 的音轨要从整片混音里裁，不能重新合成一遍区间**
+重新按区间 build 一次会让片段开头重新淡入，增益也跟整片对不上（实测差 1 dB 以上）。
+修法：先按整片时长混出完整音轨，再用 ffmpeg `-ss/-t` 裁；裁出来的均值与整片同段完全一致。
+
+**40. 模板包的目录名必须等于 manifest.name**
+两个地方各写一个名字，很容易对不上：加载时按目录扫、注册时按 name，一旦不一致就会出现「明明装了却找不到」的怪现象。
+修法：校验时强制 `目录名 == manifest.name`，不一致直接报错并给出两个名字。
