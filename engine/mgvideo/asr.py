@@ -198,6 +198,26 @@ def find_torch_python(comfy=None):
     return None
 
 
+def transcribe_array(arr, sr, language="zh", chunk_length_s=30):
+    """对内存里的波形直接转写，返回带时间戳的 chunks（不落盘）。
+
+    配音这块要用：每段配好音，立刻拿"真实停顿"反推字幕时间。
+    """
+    whisper_mod, loader_mod = _import_whisper()
+    pipe = whisper_mod._get_whisper_pipeline("whisper-large-v3-turbo", "auto",
+                                             loader_mod.resolve_device("auto"), False)
+    out = pipe({"array": arr.astype("float32"), "sampling_rate": int(sr)},
+               return_timestamps=True,
+               generate_kwargs={"language": language, "task": "transcribe"},
+               chunk_length_s=int(chunk_length_s))
+    chunks = []
+    for s in (out.get("chunks") or []):
+        ts = s.get("timestamp") or (0.0, 0.0)
+        chunks.append({"start": float(ts[0] or 0.0), "end": float(ts[1] or 0.0),
+                       "text": (s.get("text") or "").strip()})
+    return chunks
+
+
 def transcribe(wav_path, model="whisper-large-v3-turbo", language="zh", chunk_length_s=30,
                comfy=None, device="auto"):
     """跑一次本地转写，返回 whisper 的 segments（含 start/end/text）"""
