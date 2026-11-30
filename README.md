@@ -39,7 +39,7 @@ npm i -g @dsai-q/dsh-mg-video     # 或者直接 npx
 
 ```bash
 mgvideo doctor      # Python / Pillow / numpy / ffmpeg 是否齐
-mgvideo selftest    # 19 条回归断言（seg 归一化、漏边、空段、字幕越界、单段补丁…）
+mgvideo selftest    # 29 条回归断言（seg 归一化、漏边、空段、字幕越界、单段补丁、模板包、MCP…）
 ```
 
 `selftest` 不是摆设：每一条断言都对应一个真实修过的缺陷，改动后先跑它。
@@ -71,6 +71,61 @@ mgvideo frames --spec spec.json --at 12.5 --out stills
 
 `patch` 的前提是帧目录里已经有整片所有帧，缺帧会直接报错、不会拼出半条片；
 拼完时长与整片一致，其余场景的帧一个字节都不动。
+
+## 只渲一小段：--range
+
+校对细节时不用整片渲一遍：
+
+```bash
+mgvideo render spec.json -o clip.mp4 --range 12.5:18     # 只出这 5.5 秒
+```
+
+音轨是从整片混音里裁出来的，不是重新合成一遍——所以增益与淡入相位跟整片一致，
+不会在片段开头突然淡入。
+
+## 自动字幕：本地 whisper → WebVTT
+
+```bash
+mgvideo captions --voice 旁白.wav --out 旁白.vtt          # 只出字幕
+mgvideo captions --voice 旁白.wav --spec spec.json --write # 顺手写回 spec 的 caption
+```
+
+- 全本地，用本机 whisper（ComfyUI 那套权重），不联网
+- 默认**保留 spec 里已有的文案，只按识别结果补时间**；要连文案一起覆盖加 `--overwrite-text`
+- 长句会按标点拆成多条，每条默认不超过 24 字（`--max-chars` 可调）
+- 转写要 torch，而引擎自带的 venv 里没有：命令会自动找到 ComfyUI 的 Python 重跑一次，
+  也可以用 `--comfy` 或 `MG_ASR_PYTHON` 指定
+
+## 模板包：第三方也能加模板
+
+一个模板包就是一个普通文件夹：
+
+```
+my-pack/
+  manifest.json   必填：name / version / description；可选 author / params / preview
+  render.py       必填：def render(img, sc, p, ctx)
+  preview.png     可选
+```
+
+```bash
+mgvideo templates list                          # 内置 9 个 + 已加载的包
+mgvideo templates validate examples/packs/wave  # 校一个包，哪条不合规点哪条
+```
+
+扫描路径：`MG_TEMPLATE_PATH`（多个用系统路径分隔符）+ 仓库内 `templates_packs/` + `examples/packs/`。
+仓库里自带一个 `examples/packs/wave` 作为样板。目录名必须和 `manifest.name` 一致。
+
+## 接别的 agent：MCP
+
+不是 DSH 的客户端（Claude Code、Codex、Cursor、Claude Desktop）直接用 MCP：
+
+```bash
+mgvideo mcp              # stdio JSON-RPC，接到任何支持 MCP 的客户端
+mgvideo mcp --selftest   # 不开交互，跑一遍 initialize → tools/list → tools/call
+```
+
+暴露 7 个工具（render / check / lint / layers / patch / frames / captions）和两个资源
+（`mgvideo://spec`、`mgvideo://layers`）。工具名与 DSH 插件里的 `mg_*` 一致，提示词可以复用。
 
 清单长这样（节选）：
 
