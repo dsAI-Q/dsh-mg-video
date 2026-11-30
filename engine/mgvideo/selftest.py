@@ -20,7 +20,7 @@ import wave
 import numpy as np
 from PIL import Image
 
-from . import audio, core as C, fx, lint, render
+from . import asr, audio, core as C, fx, lint, mcp, render, templates
 
 
 def _tmpdir():
@@ -302,6 +302,165 @@ def run(verbose=True):
         C.configure(1920, 1080, 1.25)
         return "1080p S=SS，720p/1440p 按高度等比"
 
+    # 21. --range 按秒区间：帧数、时长、音轨都要对得上
+    def c_range_render():
+        spec = {"size": [320, 180], "fps": 10, "background": "none", "transition": "none",
+                "audio": {"bgm": True},
+                "scenes": [{"template": "title", "duration": 1.0},
+                           {"template": "title", "duration": 1.0}]}
+        out = os.path.join(tmp, "range.mp4")
+        info = render.render(spec, out, out_dir=os.path.join(tmp, "range-frames"),
+                             workers=1, keep_frames=True, time_range=(0.5, 1.5))
+        assert info["frames"] == 10, f"1.0s × 10fps 应为 10 帧，实际 {info['frames']}"
+        assert abs(info["seconds"] - 1.0) < 1e-6, f"时长不对：{info['seconds']}"
+        assert info["source_frame_range"] == [5, 14], info["source_frame_range"]
+        # 音轨非静音
+        from .render import ffmpeg_bin
+        r = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", out, "-af", "volumedetect",
+                            "-f", "null", os.devnull], capture_output=True)
+        txt = (r.stderr or b"").decode("utf-8", "ignore")
+        assert "max_volume" in txt and "-91" not in txt.split("max_volume")[1][:40], "区间片没有声音"
+        return f"{info['frames']} 帧 / {info['seconds']}s / 有音轨"
+
+    # 22. --range 写错要立刻报错，别渲出一段怪东西
+    def c_range_bad():
+        spec = {"size": [320, 180], "fps": 10, "audio": {"bgm": False},
+                "scenes": [{"template": "title", "duration": 1.0}]}
+        for bad in ((1.0, 1.0), (2.0, 1.5)):
+            try:
+                render.render(spec, os.path.join(tmp, "x.mp4"),
+                              out_dir=os.path.join(tmp, "x"), workers=1, time_range=bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"range={bad} 没报错")
+        try:
+            render.render(spec, os.path.join(tmp, "x.mp4"), out_dir=os.path.join(tmp, "x"),
+                          workers=1, time_range=(0.0, 0.5), scene_range=(1, 2))
+        except ValueError as e:
+            assert "range" in str(e) or "shard" in str(e)
+            return "反区间与混用都被拦"
+        raise AssertionError("range 与 scene-range 混用没报错")
+
+    # 23. WebVTT 格式：头、时间轴、cue 编号
+    def c_vtt():
+        cues = [{"from": 0.0, "to": 1.25, "text": "第一句"},
+                {"from": 2.5, "to": 4.0, "text": "第二句"}]
+        vtt = asr.to_vtt(cues)
+        assert vtt.startswith("WEBVTT\n"), vtt[:20]
+        assert "00:00:00.000 --> 00:00:01.250" in vtt, vtt
+        assert "00:00:02.500 --> 00:00:04.000" in vtt, vtt
+        assert vtt.count("-->") == 2
+        return "2 条 cue，时间轴格式正确"
+
+    # 24. 断句：长句按标点拆开且时间连续
+    def c_split():
+        segs = [{"start": 0.0, "end": 6.0,
+                 "text": "这是第一句话，比较长一点。这是第二句话，也不短。这是第三句。"}]
+        cues = asr.split_cues(segs, max_chars=10)
+        assert len(cues) >= 3, f"没拆开：{cues}"
+        assert abs(cues[0]["from"]) < 1e-6
+        assert abs(cues[-1]["to"] - 6.0) < 1e-3, f"末条该到 6.0s，实际 {cues[-1]['to']}"
+        for i in range(len(cues) - 1):
+            assert abs(cues[i]["to"] - cues[i + 1]["from"]) < 1e-3, "时间不连续"
+        for c in cues:
+            assert c["to"] > c["from"], f"时间窗为空：{c}"
+        return f"{len(cues)} 条，首尾对齐 6.0s"
+
+    # 25. 字幕写回 spec：保留原文案，只补时间，且落在 [0,1]
+    def c_caption_apply():
+        spec = {"size": [320, 180], "fps": 10,
+                "scenes": [{"template": "title", "duration": 2.0, "caption": "原文"},
+                           {"template": "title", "duration": 2.0}]}
+        cues = [{"from": 0.2, "to": 1.6, "text": "识别出来的字"},
+                {"from": 2.5, "to": 3.4, "text": "第二段"}]
+        new, stats = asr.apply_to_spec(spec, cues, keep_text=True)
+        assert new["scenes"][0]["caption"]["text"] == "原文", "把原文案覆盖了"
+        cap = new["scenes"][0]["caption"]
+        assert 0 <= cap["from"] < cap["to"] <= 1, cap
+        assert new["scenes"][1]["caption"]["text"] == "第二段"
+        assert stats["scenes_with_caption"] == 2
+        return f"两段都补上时间，原文案保留"
+
+    # 26. MCP 协议：initialize / tools.list / tools.call 往返
+    def c_mcp():
+        r = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert r["result"]["serverInfo"]["name"] == "mgvideo"
+        r = mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        names = [t["name"] for t in r["result"]["tools"]]
+        assert len(names) >= 7, names
+        for t in r["result"]["tools"]:
+            assert t.get("inputSchema"), f"{t['name']} 缺 inputSchema"
+        p = os.path.join(tmp, "mcp.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"size": [320, 180], "fps": 10,
+                       "scenes": [{"template": "title", "duration": 1}]}, f)
+        r = mcp.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {"name": "mg_check", "arguments": {"specPath": p}}})
+        assert "scenes" in r["result"]["content"][0]["text"]
+        return f"{len(names)} 个工具，call 有返回"
+
+    # 27. MCP 的 stdio 传输：一行进一行出，通知不回包
+    def c_mcp_stdio():
+        import io
+        inp = io.StringIO(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+        out = io.StringIO()
+        mcp.serve(stdin=inp, stdout=out)
+        lines = [l for l in out.getvalue().splitlines() if l.strip()]
+        assert len(lines) == 2, f"通知不该回包，实际回了 {len(lines)} 条：{lines}"
+        first = json.loads(lines[0])
+        assert first["id"] == 1 and first["result"]["serverInfo"]["version"]
+        return "2 条响应，通知不回包"
+
+    # 28. 模板包：合格的能加载并出帧
+    def c_pack_load():
+        pack = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))), "examples", "packs", "wave")
+        if not os.path.isdir(pack):
+            raise AssertionError(f"示例模板包不在：{pack}")
+        man = templates.validate_pack(pack)
+        assert man["name"] == "wave", man
+        templates.load_packs(force=True)
+        assert "wave" in templates.TEMPLATES, f"没注册：{list(templates.TEMPLATES)[-3:]}"
+        spec = {"size": [320, 180], "fps": 10, "background": "none", "transition": "none",
+                "scenes": [{"template": "wave", "duration": 0.3, "text": "波浪"}]}
+        render._prepare(spec)
+        img = render.frame_image(0, spec)
+        assert img.size == (C.CW, C.CH)
+        return "wave 包已注册并出帧"
+
+    # 29. 模板包：坏 manifest 要被点名拒绝
+    def c_pack_bad():
+        d = os.path.join(tmp, "badpack")
+        os.makedirs(d, exist_ok=True)
+        cases = [
+            ({"version": "1.0.0", "description": "缺 name"}, "name"),
+            ({"name": "BadName", "version": "1.0.0", "description": "名字不合法"}, "name"),
+            ({"name": "badpack", "version": "1", "description": "版本不合法"}, "version"),
+            ({"name": "badpack", "version": "1.0.0", "description": "x"}, "description"),
+        ]
+        for man, field in cases:
+            with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(man, f, ensure_ascii=False)
+            try:
+                templates.validate_pack(d)
+            except ValueError as e:
+                assert field in str(e), f"报错没点名字段 {field}：{e}"
+                continue
+            raise AssertionError(f"坏 manifest 没被拒：{man}")
+        # 缺 render.py
+        with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "badpack", "version": "1.0.0",
+                       "description": "完整但没有 render.py"}, f, ensure_ascii=False)
+        try:
+            templates.validate_pack(d)
+        except ValueError as e:
+            assert "render.py" in str(e)
+            return "缺字段/坏名字/坏版本/缺 render.py 都被点名"
+        raise AssertionError("缺 render.py 没被拒")
+
     for nm, fn in [
         ("seg 归一化", c_seg),
         ("缓动值域", c_ease),
@@ -323,6 +482,15 @@ def run(verbose=True):
         ("scene-range 按段渲", c_scene_range),
         ("spec 带 BOM", c_bom),
         ("设计单位随画布缩放", c_design_scale),
+        ("range 按秒区间", c_range_render),
+        ("range 参数校验", c_range_bad),
+        ("WebVTT 格式", c_vtt),
+        ("字幕断句", c_split),
+        ("字幕写回 spec", c_caption_apply),
+        ("MCP 协议往返", c_mcp),
+        ("MCP stdio 传输", c_mcp_stdio),
+        ("模板包加载出帧", c_pack_load),
+        ("模板包校验报错", c_pack_bad),
     ]:
         case(nm, fn)
 
