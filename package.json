@@ -21,8 +21,11 @@
   },
   "files": [
     "src",
-    "engine/mgvideo",
-    "examples",
+    "engine/mgvideo/*.py",
+    "examples/*.json",
+    "examples/packs/*/manifest.json",
+    "examples/packs/*/render.py",
+    "examples/packs/*/preview.png",
     "templates_packs",
     "SKILL.md",
     "PITFALLS.md",
