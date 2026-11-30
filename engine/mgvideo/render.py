@@ -53,6 +53,7 @@ def _prepare(spec):
     scenes = spec.get("scenes") or []
     if not scenes:
         raise ValueError("spec 里 scenes 是空的：至少要有一段")
+    templates.load_packs()          # 目录里的模板包也要能直接用
     for i, sc in enumerate(scenes):
         if "template" not in sc:
             raise ValueError(f"第 {i + 1} 段缺 template 字段")
@@ -224,7 +225,7 @@ def ffmpeg_bin():
 
 
 def render(spec, out_mp4, out_dir=None, workers=None, keep_frames=False, progress=None, shard=None,
-           scene_range=None):
+           scene_range=None, time_range=None):
     """渲染整片。返回统计信息。
 
     并行有两种方式：
@@ -234,14 +235,33 @@ def render(spec, out_mp4, out_dir=None, workers=None, keep_frames=False, progres
          任何环境都能用，也方便放到多台机器上分。
       3) scene_range=(lo, hi)：只渲染第 lo..hi-1 段（1 基，hi 不含）。给「两个进程
          各渲一半」用；两个进程的范围绝不能重叠，否则同一帧会被写两次。
+      4) time_range=(lo, hi)：只渲染 lo..hi 秒，产出一段独立可播的短片（会编码）。
+         音轨从整片混音里裁，不重新淡入，增益与淡入相位保持原样。
     """
     total = _prepare(spec)
     fps = int(spec.get("fps", 30))
     out_dir = out_dir or os.path.join(os.path.dirname(os.path.abspath(out_mp4)), "frames")
     os.makedirs(out_dir, exist_ok=True)
 
+    if time_range and (shard or scene_range):
+        raise ValueError("--range 不能和 --shard / --scene-range 一起用：一个是出整段短片，一个是分片出帧")
+
     idxs = list(range(total))
-    if shard:
+    frame_offset = 0
+    if time_range:
+        lo, hi = float(time_range[0]), float(time_range[1])
+        if hi <= lo:
+            raise ValueError(f"--range 的结束必须晚于开始，收到 {lo}:{hi}")
+        first = max(0, int(round(lo * fps)))
+        last = min(total, int(round(hi * fps)))
+        if last <= first:
+            raise ValueError(
+                f"--range {lo}:{hi} 里没有帧（整片只有 {total / fps:.2f}s，共 {total} 帧）")
+        if last - first > total:
+            raise ValueError("--range 算出来的帧数比整片还多，检查 fps 与秒数")
+        idxs = list(range(first, last))
+        frame_offset = first
+    elif shard:
         i, n = shard
         idxs = [f for f in idxs if f % n == i]
     elif scene_range:
@@ -254,7 +274,7 @@ def render(spec, out_mp4, out_dir=None, workers=None, keep_frames=False, progres
         start = _TIMELINE[lo - 1][1]
         end = _TIMELINE[hi - 2][2]
         idxs = list(range(start, end))
-    tasks = [(i, os.path.join(out_dir, f"{i:04d}.png"), spec) for i in idxs]
+    tasks = [(i, os.path.join(out_dir, f"{i - frame_offset:04d}.png"), spec) for i in idxs]
 
     workers = workers or min(os.cpu_count() or 4, 8)
     finished = set()
@@ -294,14 +314,41 @@ def render(spec, out_mp4, out_dir=None, workers=None, keep_frames=False, progres
         bounds = [a / fps for _, a, b in _TIMELINE][1:]
         ticks = [float(x) for x in audio.get("ticks", [])]
         hits = [float(x) for x in audio.get("hits", [])]
-        wav = os.path.join(out_dir, "mix.wav")
-        A.build(total / fps, wav, voice=audio.get("voice"), scene_bounds=bounds, ticks=ticks, hits=hits)
+
+        def _build(path, duration):
+            return A.build(duration, path, voice=audio.get("voice"), scene_bounds=bounds,
+                           ticks=ticks, hits=hits)
+
+        if time_range:
+            # 先按整片混，再裁出区间：这样增益和淡入相位跟整片一致，
+            # 不会在区间开头重新淡入一遍。
+            full = os.path.join(out_dir, "_full_mix.wav")
+            _build(full, total / fps)
+            lo, hi = float(time_range[0]), float(time_range[1])
+            dur = (idxs[-1] + 1 - idxs[0]) / fps
+            start = idxs[0] / fps
+            wav = os.path.join(out_dir, "mix.wav")
+            subprocess.run([ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y",
+                            "-i", full, "-ss", f"{start:.6f}", "-t", f"{dur:.6f}",
+                            "-c:a", "pcm_s16le", wav], check=True)
+            try:
+                os.remove(full)
+            except OSError:
+                pass
+        else:
+            wav = os.path.join(out_dir, "mix.wav")
+            _build(wav, total / fps)
 
     encode(spec, out_dir, out_mp4, wav)
     if not keep_frames:
         shutil.rmtree(out_dir, ignore_errors=True)
-    return {"output": out_mp4, "frames": total, "seconds": round(total / fps, 2),
+    info = {"output": out_mp4, "frames": len(tasks),
+            "seconds": round(len(tasks) / fps, 3),
             "size_mb": round(os.path.getsize(out_mp4) / 1048576, 2)}
+    if time_range:
+        info["range"] = [round(idxs[0] / fps, 3), round((idxs[-1] + 1) / fps, 3)]
+        info["source_frame_range"] = [idxs[0], idxs[-1]]
+    return info
 
 
 def encode(spec, frames_dir, out_mp4, wav=None):
