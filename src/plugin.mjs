@@ -204,6 +204,41 @@ export function apply(ctx, config = {}) {
     }),
   )
 
+  ctx.effect(() =>
+    ctx.tools.register({
+      name: 'mg_voice',
+      description:
+        'Narrate a film by paragraph, not sentence by sentence: each paragraph is synthesized in one take (natural prosody and ' +
+        'connectives), then Whisper transcribes the result and the caption timings are derived from the real pauses, so subtitles ' +
+        'follow the voice instead of forcing the voice into fixed windows. Writes a voice wav plus a cues JSON; with a spec it can ' +
+        'write the cues back into scenes[].caption. Needs torch, so it re-runs itself under the torch-capable interpreter.',
+      parameters: {
+        ref: { type: 'string', required: true, description: 'Reference voice sample (mp3/wav) to clone.' },
+        paras: {
+          type: 'string', required: true,
+          description: 'JSON file: [{"start": 0.4, "text": "one whole spoken paragraph"}, ...].',
+        },
+        total: { type: 'number', required: true, description: 'Total film length in seconds.' },
+        out: { type: 'string', required: true, description: 'Where to write the voice wav.' },
+        cues: { type: 'string', description: 'Where to write the cues JSON. Defaults next to out.' },
+        specPath: { type: 'string', description: 'Optional spec to write captions into.' },
+        write: { type: 'boolean', description: 'With specPath: write the captions back into the file.' },
+        maxTempo: { type: 'number', description: 'Max speed-up allowed when a paragraph overruns (default 1.08).' },
+      },
+      output,
+      async execute({ ref, paras, total, out, cues, specPath, write, maxTempo }) {
+        if (!ref || !paras || !total || !out) return 'Missing ref, paras, total or out.'
+        const args = ['voice', '--ref', path.resolve(workDir, ref), '--paras', path.resolve(workDir, paras),
+          '--total', String(total), '--out', path.resolve(workDir, out)]
+        if (cues) args.push('--cues', path.resolve(workDir, cues))
+        if (specPath) args.push('--spec', path.resolve(workDir, specPath))
+        if (write) args.push('--write')
+        if (maxTempo) args.push('--max-tempo', String(maxTempo))
+        return call(args, ENGINE_DIR)
+      },
+    }),
+  )
+
   // 启动时做一次环境自检，把结论写进日志，方便排查
   ctx.effect(() => {
     findPython()
