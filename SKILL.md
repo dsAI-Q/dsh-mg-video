@@ -99,10 +99,36 @@ mgvideo layers spec.json --out layers.json          # 先看这版有哪些层
 mgvideo patch  spec.json --scene 3 --set "caption.text=换一句" \
                --frames-dir frames -o out.mp4        # 只重渲第 3 段
 mgvideo frames --spec spec.json --at 12.5 --out stills  # 单帧核对
+mgvideo render spec.json -o clip.mp4 --range 12.5:18    # 只出这 5.5 秒
 ```
 
 整片渲一次几分钟，单段补丁几秒。前提是上一次 render 用了 `--keep-frames`（帧目录要在），
-缺帧会直接报错而不是拼出半条片。
+缺帧会直接报错而不是拼出半条片。`--range` 的音轨从整片混音里裁，增益和淡入相位不变。
+
+### 6.6 字幕不要手写：让机器转
+
+```bash
+mgvideo captions --voice 旁白.wav --spec spec.json --write
+```
+
+本地 whisper 转写 → 断句 → 写回 `scenes[].caption`。**默认保留 spec 里已有的文案，只补时间**，
+所以文案照常自己写、时间交给它。转写要 torch，引擎 venv 里没有时会自动改用 ComfyUI 的 Python。
+
+### 6.7 想加新模板：做成模板包，不要改引擎
+
+```
+templates_packs/你的包名/
+  manifest.json   {"name":"你的包名","version":"1.0.0","description":"..."}
+  render.py       def render(img, sc, p, ctx)
+```
+
+`mgvideo templates list` 看有没有加载上，`mgvideo templates validate <目录>` 校格式。
+目录名必须与 `manifest.name` 一致；`MG_TEMPLATE_PATH` 可以指到仓库外的目录。
+
+### 6.8 给别人用：MCP
+
+`mgvideo mcp` 起 stdio MCP 服务器，Claude Code / Codex / Cursor / Claude Desktop 直接接，
+工具与 DSH 插件同名（`mg_*`），本文件的工作流同样适用。
 
 ### 7. 渲染 → 抽帧验收
 
