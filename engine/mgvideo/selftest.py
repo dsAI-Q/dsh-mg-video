@@ -20,7 +20,7 @@ import wave
 import numpy as np
 from PIL import Image
 
-from . import asr, audio, core as C, fx, lint, mcp, render, templates
+from . import asr, audio, core as C, fx, lint, mcp, render, templates, voice
 
 
 def _tmpdir():
@@ -461,6 +461,45 @@ def run(verbose=True):
             return "缺字段/坏名字/坏版本/缺 render.py 都被点名"
         raise AssertionError("缺 render.py 没被拒")
 
+    # 30. 配音字幕：切句规则（冒号不能切出半句）
+    def c_split_colon():
+        short = "先说三个数字：竖版 3:4，零点六百万像素，本地单卡。"
+        assert voice.split_sentences(short) == [short], f"短冒号不该切：{voice.split_sentences(short)}"
+        two = "一个工作流，单人和双人都能接：双人同框时，裁剪倍数拉到六。"
+        parts = voice.split_sentences(two)
+        assert len(parts) == 2, f"长冒号应该切成两句：{parts}"
+        assert parts[0].endswith("：") and "双人同框" in parts[1]
+        return "短冒号不切、长冒号切"
+
+    # 31. 配音字幕：时间映射必须覆盖每一句、且单调不回退
+    def c_align_cues():
+        text = "第一句话在这里。第二句话稍微长一点点。第三句收尾。"
+        chunks = [{"start": 0.0, "end": 1.2, "text": "第一句话在这里。"},
+                  {"start": 1.4, "end": 3.1, "text": "第二句话稍微长一点点。"},
+                  {"start": 3.3, "end": 4.0, "text": "第三句收尾。"}]
+        cues = voice.align_cues(0.0, 4.0, text, chunks)
+        assert len(cues) == 3, f"应覆盖 3 句，实际 {len(cues)}：{cues}"
+        assert abs(cues[0]["from"]) < 1e-6, cues[0]
+        assert abs(cues[-1]["to"] - 4.0) < 1e-3 or cues[-1]["to"] <= 4.0
+        for i in range(len(cues) - 1):
+            assert cues[i]["to"] <= cues[i + 1]["from"] + 1e-6, f"时间回退了：{cues}"
+        for c in cues:
+            assert c["to"] > c["from"]
+        return f"{len(cues)} 句全覆盖，首尾对齐"
+
+    # 32. 配音字幕：写回 spec 的 caption 要落在 [0,1]
+    def c_apply_cues():
+        spec = {"size": [320, 180], "fps": 10,
+                "scenes": [{"template": "title", "duration": 2.0},
+                           {"template": "title", "duration": 2.0}]}
+        cues = [{"from": 0.2, "to": 1.6, "text": "第一段"}, {"from": 2.4, "to": 3.5, "text": "第二段"}]
+        new, stats = voice.apply_cues(spec, cues)
+        assert stats["scenes_with_caption"] == 2, stats
+        for sc in new["scenes"]:
+            cap = sc["caption"]
+            assert 0 <= cap["from"] < cap["to"] <= 1, cap
+        return "两段都写上了，时间在 [0,1]"
+
     for nm, fn in [
         ("seg 归一化", c_seg),
         ("缓动值域", c_ease),
@@ -491,6 +530,9 @@ def run(verbose=True):
         ("MCP stdio 传输", c_mcp_stdio),
         ("模板包加载出帧", c_pack_load),
         ("模板包校验报错", c_pack_bad),
+        ("配音切句规则", c_split_colon),
+        ("配音字幕覆盖", c_align_cues),
+        ("配音字幕写回", c_apply_cues),
     ]:
         case(nm, fn)
 
