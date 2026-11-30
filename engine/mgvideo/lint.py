@@ -108,6 +108,7 @@ def layers(spec):
 def check_spec(spec):
     from . import templates, render
 
+    templates.load_packs()          # 目录里的模板包也算合法模板
     probs = []
     fps = int(spec.get("fps", 30))
     size = spec.get("size", [1920, 1080])
