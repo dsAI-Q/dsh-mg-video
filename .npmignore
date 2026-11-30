@@ -1,0 +1,11 @@
+# 打包时要排除的东西（files 白名单之外，再挡一层）
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+frames/
+out/
+*.mp4
+*.wav
+node_modules/
+.DS_Store
