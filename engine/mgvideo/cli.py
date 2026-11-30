@@ -301,6 +301,72 @@ def cmd_templates(a):
     return 0
 
 
+def _needs_torch():
+    try:
+        import torch  # noqa: F401
+        return False
+    except ModuleNotFoundError:
+        return True
+
+
+def _delegate_to_torch():
+    """转写/配音要 torch，而引擎自带的 venv 没有；自动换到带 torch 的 Python 重跑同一条命令。"""
+    from . import asr
+    if os.environ.get("MG_ASR_DELEGATED"):
+        raise SystemExit("即便换了带 torch 的 Python 仍然失败，检查 torch 与 whisper 权重")
+    py = asr.find_torch_python()
+    if not py:
+        raise SystemExit(
+            "这个子命令需要 torch：本机的 torch 在 ComfyUI 的 Python 里。\n"
+            "用 --comfy 指定 ComfyUI 目录，或设 MG_ASR_PYTHON 指向带 torch 的 python.exe")
+    env = dict(os.environ, MG_ASR_DELEGATED="1",
+               PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+               PYTHONIOENCODING="utf-8")
+    print(f"[mgvideo] 换用带 torch 的解释器：{py}", file=sys.stderr)
+    return subprocess.run([py, "-m", "mgvideo", *sys.argv[1:]], env=env).returncode
+
+
+def cmd_voice(a):
+    """按自然段配音：整段一口气合成，再反推字幕时间。"""
+    import json as _json
+
+    from . import voice
+
+    if not os.path.exists(a.ref):
+        raise SystemExit(f"参考音色不存在：{a.ref}")
+    if not os.path.exists(a.paras):
+        raise SystemExit(f"文案不存在：{a.paras}")
+    if _needs_torch():
+        return _delegate_to_torch()
+
+    paras = _json.load(open(a.paras, encoding="utf-8"))
+    for i, p in enumerate(paras):
+        if "text" not in p or "start" not in p:
+            raise SystemExit(f"第 {i + 1} 段缺 start 或 text")
+    total = float(a.total)
+    work = a.workdir or (os.path.splitext(a.out)[0] + "-parts")
+    track, cues, report = voice.build_voice(paras, a.ref, total, work,
+                                            max_tempo=a.max_tempo, cfg_scale=a.cfg_scale)
+    voice.save_wav(a.out, track, voice.SR_OUT)
+    cues_path = a.cues or (os.path.splitext(a.out)[0] + "-cues.json")
+    with open(cues_path, "w", encoding="utf-8") as f:
+        _json.dump(cues, f, ensure_ascii=False, indent=2)
+
+    info = {"voice": os.path.abspath(a.out), "cues_file": os.path.abspath(cues_path),
+            "cues": len(cues), "paragraphs": report}
+    if a.spec:
+        from . import render
+        spec = render.load_spec(a.spec)
+        new, stats = voice.apply_cues(spec, cues)
+        info.update(stats)
+        if a.write:
+            with open(a.spec, "w", encoding="utf-8") as f:
+                _json.dump(new, f, ensure_ascii=False, indent=2)
+            info["spec_written"] = os.path.abspath(a.spec)
+    print(_json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_captions(a):
     """本地转写 → WebVTT 字幕；可选写回 spec 的 scenes[].caption"""
     import json as _json
@@ -426,6 +492,19 @@ def main(argv=None):
     cp.add_argument("--chunk", type=int, default=30, help="whisper 分段秒数")
     cp.add_argument("--comfy", default=None, help="ComfyUI 目录（找 whisper 节点用）")
     cp.set_defaults(fn=cmd_captions)
+
+    vo = sub.add_parser("voice", help="按自然段配音：整段一口气合成，再用转写反推字幕时间")
+    vo.add_argument("--ref", required=True, help="参考音色（mp3/wav），clone 用")
+    vo.add_argument("--paras", required=True, help="JSON：[{start, text}]，一段一口气")
+    vo.add_argument("--total", type=float, required=True, help="成片总时长（秒）")
+    vo.add_argument("--out", required=True, help="输出人声 wav")
+    vo.add_argument("--cues", default=None, help="字幕 JSON 输出路径；默认与 --out 同名")
+    vo.add_argument("--workdir", default=None, help="中间文件目录")
+    vo.add_argument("--max-tempo", type=float, default=1.08, help="超预算时允许的最大加速")
+    vo.add_argument("--cfg-scale", type=float, default=1.0, help="1.0 = 照参考音色克隆")
+    vo.add_argument("--spec", default=None, help="可选：把字幕写回这个 spec 的 caption")
+    vo.add_argument("--write", action="store_true", help="配合 --spec 写回文件")
+    vo.set_defaults(fn=cmd_voice)
 
     mc = sub.add_parser("mcp", help="stdio MCP 服务器（给 Claude Code / Cursor 等客户端用）")
     mc.add_argument("--selftest", action="store_true", help="不开交互，跑一遍协议往返自检")
