@@ -417,3 +417,110 @@ TEMPLATES = {
     "title": t_title, "number": t_number, "compare": t_compare, "flow": t_flow,
     "timeline": t_timeline, "quote": t_quote, "bullets": t_bullets, "shot": t_shot, "end": t_end,
 }
+
+
+# ---------------------------------------------------------------- 模板包
+#
+# 一个模板包就是一个普通文件夹：
+#   mypack/
+#     manifest.json   必填：name / version / description；可选 author / params / preview
+#     render.py       必填：def render(img, sc, p, ctx)
+#     preview.png     可选：给列表用
+#
+# 加载路径：环境变量 MG_TEMPLATE_PATH（多个用系统路径分隔符） + 仓库内 templates_packs/
+# 这样第三方可以加模板而不必改引擎代码——这也是「模板库」能长大的前提。
+
+BUILTIN_NAMES = tuple(TEMPLATES)
+PACK_MANIFEST = ("name", "version", "description")
+
+
+def _pack_dirs(paths=None):
+    if paths is None:
+        env = os.environ.get("MG_TEMPLATE_PATH", "")
+        paths = [p for p in env.split(os.pathsep) if p.strip()] if env else []
+        here = os.path.dirname(os.path.abspath(__file__))
+        for cand in (os.path.join(os.path.dirname(os.path.dirname(here)), "templates_packs"),
+                     os.path.join(os.path.dirname(os.path.dirname(here)), "examples", "packs")):
+            paths.append(cand)
+    return [p for p in paths if p and os.path.isdir(p)]
+
+
+def validate_pack(folder):
+    """校验一个模板包目录，返回 manifest；不合规抛 ValueError（点名哪个字段）"""
+    import json
+    import re
+
+    if not os.path.isdir(folder):
+        raise ValueError(f"不是目录：{folder}")
+    man_path = os.path.join(folder, "manifest.json")
+    if not os.path.exists(man_path):
+        raise ValueError(f"缺 manifest.json：{folder}")
+    with open(man_path, encoding="utf-8-sig") as f:
+        try:
+            man = json.load(f)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"manifest.json 不是合法 JSON（{e}）")
+    for k in PACK_MANIFEST:
+        if not man.get(k):
+            raise ValueError(f"manifest 缺字段：{k}")
+    name = str(man["name"])
+    if not re.match(r"^[a-z][a-z0-9_-]{1,30}$", name):
+        raise ValueError(f"manifest 的 name 不合法（要小写字母开头、2–31 位、可含 - 和 _）：{name}")
+    if not re.match(r"^\d+\.\d+\.\d+", str(man["version"])):
+        raise ValueError(f"manifest 的 version 要像 1.0.0：{man['version']}")
+    if not isinstance(man.get("description"), str) or len(man["description"]) < 4:
+        raise ValueError("manifest 的 description 太短，写清这个模板是干什么的")
+    if os.path.basename(folder.rstrip("\\/")) != name:
+        raise ValueError(
+            f"目录名要和 manifest.name 一致：目录 {os.path.basename(folder)} / name {name}")
+    rp = os.path.join(folder, "render.py")
+    if not os.path.exists(rp):
+        raise ValueError(f"缺 render.py：{folder}")
+    return man
+
+
+def load_pack(folder):
+    """把一个模板包加载成模板函数"""
+    import importlib.util
+
+    man = validate_pack(folder)
+    rp = os.path.join(folder, "render.py")
+    spec = importlib.util.spec_from_file_location(f"mgpack_{man['name']}", rp)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "render", None)
+    if not callable(fn):
+        raise ValueError(f"render.py 里没有可调用的 render(img, sc, p, ctx)：{folder}")
+    man["_folder"] = os.path.abspath(folder)
+    return man, fn
+
+
+_LOADED_PACKS = {}
+
+
+def load_packs(paths=None, force=False):
+    """扫描并注册模板包，返回 {name: manifest}。已加载的不会重复加载（除非 force）"""
+    if _LOADED_PACKS and not force:
+        return dict(_LOADED_PACKS)
+    if force:
+        for n in list(_LOADED_PACKS):
+            TEMPLATES.pop(n, None)
+        _LOADED_PACKS.clear()
+    found = {}
+    for root in _pack_dirs(paths):
+        for entry in sorted(os.listdir(root)):
+            folder = os.path.join(root, entry)
+            if not os.path.isdir(folder) or entry.startswith((".", "_")):
+                continue
+            try:
+                man, fn = load_pack(folder)
+            except ValueError as e:
+                print(f"[mgvideo] 跳过模板包 {entry}：{e}", flush=True)
+                continue
+            if man["name"] in BUILTIN_NAMES:
+                print(f"[mgvideo] 模板包 {man['name']} 与内置模板同名，跳过", flush=True)
+                continue
+            TEMPLATES[man["name"]] = fn
+            _LOADED_PACKS[man["name"]] = man
+            found[man["name"]] = man
+    return dict(_LOADED_PACKS)
