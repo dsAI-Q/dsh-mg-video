@@ -1,6 +1,6 @@
 {
   "name": "@dsai-q/dsh-mg-video",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Motion-graphics video renderer for DSH: one JSON manifest becomes a 1080p MG video. Template library, effect library, screenshot callouts for screen recordings, and procedural audio — all local, no API.",
   "type": "module",
   "license": "MIT",
@@ -23,6 +23,7 @@
     "src",
     "engine/mgvideo",
     "examples",
+    "templates_packs",
     "SKILL.md",
     "PITFALLS.md",
     "cordis.patch.yml",
@@ -41,6 +42,8 @@
     "ffmpeg",
     "pillow",
     "comfyui",
+    "mcp",
+    "captions",
     "dsh-plugin"
   ]
 }
