@@ -105,16 +105,32 @@ mgvideo render spec.json -o clip.mp4 --range 12.5:18    # 只出这 5.5 秒
 整片渲一次几分钟，单段补丁几秒。前提是上一次 render 用了 `--keep-frames`（帧目录要在），
 缺帧会直接报错而不是拼出半条片。`--range` 的音轨从整片混音里裁，增益和淡入相位不变。
 
-### 6.6 字幕不要手写：让机器转
+### 6.6 配音：按自然段合成，别一句一条
 
 ```bash
-mgvideo captions --voice 旁白.wav --spec spec.json --write
+mgvideo voice --ref 音色.mp3 --paras paras.json --total 35.57 --out voice.wav --cues caps.json
 ```
 
-本地 whisper 转写 → 断句 → 写回 `scenes[].caption`。**默认保留 spec 里已有的文案，只补时间**，
-所以文案照常自己写、时间交给它。转写要 torch，引擎 venv 里没有时会自动改用 ComfyUI 的 Python。
+paras.json 是「起点 + 一整段口播」，**不是一句一条**：
 
-### 6.7 想加新模板：做成模板包，不要改引擎
+```json
+[{"start": 0.4, "text": "先说三个数字：竖版 3:4，零点六百万像素，本地单卡。这个分辨率下，她走到中景，脸只剩八十个像素宽。"}]
+```
+
+逐句合成会让每句重新起调，句间没有连接语气，听着像念词条——这是「不自然、不连贯」的主因。
+成段合成才有连读和自然停顿。
+
+字幕时间由录音反推（命令自己完成）：每段配好音就转写一次，用真实停顿把句子映射到时间轴。
+所以**先定文案和段起点，字幕交给它算**，不要先写死字幕窗口再硬塞声音。
+
+句子要写成人话，带连接词（「但你看」「而且」「双人同框时」），别写成术语条。
+
+### 6.7 给已有录音配字幕
+
+`mgvideo captions --voice 旁白.wav --spec spec.json --write`：本地 whisper 转写 → 断句 → 写回 caption。
+默认保留你写好的文案、只补时间。
+
+### 6.8 想加新模板：做成模板包，不要改引擎
 
 ```
 templates_packs/你的包名/
