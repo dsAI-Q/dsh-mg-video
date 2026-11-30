@@ -1,0 +1,13 @@
+{
+  "name": "wave",
+  "version": "1.0.0",
+  "description": "一行字逐字波浪起伏，靠 amplitude / frequency 调幅度与频率。",
+  "author": "dsAI-Q",
+  "params": {
+    "text": "要显示的字（默认取 title）",
+    "amplitude": "起伏幅度，默认 18",
+    "frequency": "起伏频率，默认 2.2",
+    "note": "可选的副标注"
+  },
+  "preview": "preview.png"
+}
