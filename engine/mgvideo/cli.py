@@ -106,10 +106,16 @@ def cmd_render(a):
             raise SystemExit("--scene-range 要写成 a:b，例如 3:5（第 3、4 段，右边界不含）")
         lo, hi = [int(x) for x in a.scene_range.split(":")]
         scene_range = (lo, hi)
+    time_range = None
+    if a.range:
+        if ":" not in a.range:
+            raise SystemExit("--range 要写成 起:止 秒，例如 12.5:18")
+        lo, hi = [float(x) for x in a.range.split(":")]
+        time_range = (lo, hi)
     info = render.render(spec, a.out, out_dir=a.frames_dir, workers=a.workers,
                          keep_frames=a.keep_frames, progress=prog,
                          shard=tuple(int(x) for x in a.shard.split("/")) if a.shard else None,
-                         scene_range=scene_range)
+                         scene_range=scene_range, time_range=time_range)
     print()
     print(json.dumps(info, ensure_ascii=False, indent=2))
 
@@ -264,6 +270,99 @@ def cmd_probe(a):
     print(json.dumps(info, ensure_ascii=False, indent=2))
 
 
+def cmd_templates(a):
+    """列出 / 校验模板包（模板 = 文件夹 + manifest.json + render.py）"""
+    from . import templates
+
+    if a.action == "validate":
+        if not a.path:
+            raise SystemExit("validate 需要一个模板包目录")
+        try:
+            man = templates.validate_pack(a.path)
+        except ValueError as e:
+            print(f"不合规：{e}")
+            return 1
+        print(json.dumps({"ok": True, "manifest": man}, ensure_ascii=False, indent=2))
+        return 0
+
+    packs = templates.load_packs(paths=a.paths.split(os.pathsep) if a.paths else None, force=True)
+    data = {"builtin": list(templates.BUILTIN_NAMES), "packs": packs}
+    if a.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    print(f"内置模板（{len(templates.BUILTIN_NAMES)}）：{' '.join(templates.BUILTIN_NAMES)}")
+    if packs:
+        print(f"模板包（{len(packs)}）：")
+        for n, m in packs.items():
+            print(f"  {n:12s} {m['version']:8s} {m['description']}")
+    else:
+        print("模板包（0）：把包放在 templates_packs/ 或 examples/packs/，"
+              "或用 MG_TEMPLATE_PATH 指定目录")
+    return 0
+
+
+def cmd_captions(a):
+    """本地转写 → WebVTT 字幕；可选写回 spec 的 scenes[].caption"""
+    import json as _json
+
+    from . import asr, render
+
+    if not os.path.exists(a.voice):
+        raise SystemExit(f"人声音轨不存在：{a.voice}")
+    if a.write and not a.spec:
+        raise SystemExit("--write 要配合 --spec 一起用")
+    try:
+        segs = asr.transcribe(a.voice, model=a.model, language=a.language,
+                              chunk_length_s=a.chunk, comfy=a.comfy)
+    except ModuleNotFoundError as e:
+        if "torch" not in str(e):
+            raise
+        # 转写要 torch，而 torch 通常在 ComfyUI 那套 Python 里。
+        # 自动用那个解释器重跑一次同样的命令，用户不用自己切环境。
+        if os.environ.get("MG_ASR_DELEGATED"):
+            raise SystemExit("即便换了带 torch 的 Python 仍然失败，检查 whisper 权重是否完整")
+        py = asr.find_torch_python(comfy=a.comfy)
+        if not py:
+            raise SystemExit(
+                "转写需要 torch：本机的 torch 在 ComfyUI 的 Python 里。\n"
+                "用 --comfy 指定 ComfyUI 目录，或设 MG_ASR_PYTHON 指向带 torch 的 python.exe")
+        env = dict(os.environ, MG_ASR_DELEGATED="1",
+                   PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                   PYTHONIOENCODING="utf-8")
+        print(f"[mgvideo] 用带 torch 的解释器转写：{py}", file=sys.stderr)
+        r = subprocess.run([py, "-m", "mgvideo", *sys.argv[1:]], env=env)
+        return r.returncode
+    cues = asr.split_cues(segs, max_chars=a.max_chars)
+    if not cues:
+        raise SystemExit("没转出任何句子：检查音轨是不是静音、或换 --language")
+
+    vtt = asr.to_vtt(cues)
+    out = a.out or os.path.splitext(a.voice)[0] + ".vtt"
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(vtt)
+
+    info = {"vtt": os.path.abspath(out), "cues": len(cues),
+            "seconds": round(cues[-1]["to"], 2), "model": a.model}
+    if a.spec:
+        spec = render.load_spec(a.spec)
+        new, stats = asr.apply_to_spec(spec, cues, keep_text=not a.overwrite_text)
+        info.update(stats)
+        if a.write:
+            with open(a.spec, "w", encoding="utf-8") as f:
+                _json.dump(new, f, ensure_ascii=False, indent=2)
+            info["spec_written"] = os.path.abspath(a.spec)
+    print(_json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_mcp(a):
+    """stdio MCP 服务器：把 mgvideo 的能力暴露给任何支持 MCP 的 agent"""
+    from . import mcp
+    if a.selftest:
+        return mcp.selftest()
+    return mcp.serve()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="mgvideo", description="MG 动画渲染器：一份 JSON 清单一部片")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -276,6 +375,7 @@ def main(argv=None):
     r.add_argument("--keep-frames", action="store_true")
     r.add_argument("--shard", default="", help="只渲染第 i/n 份，例如 0/4；分片跑完再统一 encode")
     r.add_argument("--scene-range", default="", help="只渲染第 a:b 段（1 基，右边界不含，如 3:5）；不开编码")
+    r.add_argument("--range", default="", help="只渲染 起:止 秒（如 12.5:18），产出独立短片，音轨同步裁剪")
     r.set_defaults(fn=cmd_render)
 
     c = sub.add_parser("check", help="校验 spec 并打印时间表")
@@ -313,6 +413,31 @@ def main(argv=None):
     pt.add_argument("--set", action="append", default=[], help="覆盖字段，如 caption.text=新文案 或 duration=3.5")
     pt.add_argument("--wav", default=None, help="现成音轨；不给就重合成")
     pt.set_defaults(fn=cmd_patch)
+
+    cp = sub.add_parser("captions", help="本地转写人声 → WebVTT 字幕；可写回 spec 的 caption")
+    cp.add_argument("--voice", required=True, help="人声音轨（16-bit PCM wav）")
+    cp.add_argument("--out", default=None, help="vtt 输出路径；默认与音轨同名")
+    cp.add_argument("--spec", default=None, help="要写回字幕的 spec")
+    cp.add_argument("--write", action="store_true", help="把结果写回 --spec 指定的文件")
+    cp.add_argument("--overwrite-text", action="store_true", help="连同文案一起覆盖（默认只补时间）")
+    cp.add_argument("--model", default="whisper-large-v3-turbo")
+    cp.add_argument("--language", default="zh")
+    cp.add_argument("--max-chars", type=int, default=24, help="单条字幕最长字数（超出会按标点拆）")
+    cp.add_argument("--chunk", type=int, default=30, help="whisper 分段秒数")
+    cp.add_argument("--comfy", default=None, help="ComfyUI 目录（找 whisper 节点用）")
+    cp.set_defaults(fn=cmd_captions)
+
+    mc = sub.add_parser("mcp", help="stdio MCP 服务器（给 Claude Code / Cursor 等客户端用）")
+    mc.add_argument("--selftest", action="store_true", help="不开交互，跑一遍协议往返自检")
+    mc.set_defaults(fn=cmd_mcp)
+
+    tp = sub.add_parser("templates", help="列出 / 校验模板包（文件夹 + manifest.json + render.py）")
+    tp.add_argument("action", nargs="?", default="list", choices=["list", "validate"],
+                    help="list 列出内置与已加载的包；validate 校验一个包目录")
+    tp.add_argument("path", nargs="?", default=None, help="validate 用：模板包目录")
+    tp.add_argument("--paths", default=None, help="额外扫描目录（多个用系统路径分隔符）")
+    tp.add_argument("--json", action="store_true")
+    tp.set_defaults(fn=cmd_templates)
 
     k = sub.add_parser("calib", help="截图坐标标定图")
     k.add_argument("video")
